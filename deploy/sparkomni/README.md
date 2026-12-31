@@ -93,6 +93,31 @@ On yoga:
 └── deploy/sparkomni/             # this folder (compose, launcher, setup, README)
 ```
 
+## Footprint & cleanup
+
+Installed footprint on `spark-3f18` (nothing outside `~/minicpm-o` and Docker):
+
+- `~/minicpm-o/` — ~24 GB (almost all the verified model pack)
+- two tagged Docker images: `sparkomni-engine:0.3.0` and `sparkomni-token2wav:0.3.0`
+- no system packages installed, no named volumes, no base images or BuildKit cache
+  left behind (build-only images/cache were pruned after building; `setup-spark.sh`
+  does the same on future installs)
+- while running: three containers + one Docker network (`minicpm-o_minicpm`)
+- on `spark-4a34`: only one line added to `~/.ssh/authorized_keys` for yoga
+
+On yoga: the launcher (`~/.local/bin/minicpm-o`), its tunnel socket under
+`~/.local/state/minicpm-o/`, and the `spark-*` SSH aliases in `~/.ssh/config`.
+No model, Node/Python packages, or services are installed on yoga.
+
+- `minicpm-o down` removes the containers and network and releases GPU/unified
+  memory; images and the model pack stay for a fast restart.
+- `minicpm-o remove` deletes the containers, network, both runtime images, any
+  build-only base images and BuildKit cache, `~/minicpm-o`, `~/.cache/sparkomni`,
+  the tunnel state, and the installed launcher on yoga, then verifies the Spark
+  has no `minicpm`/`sparkomni` files, containers, networks, or images left.
+  It keeps only SSH access and the deploy files in this git repo (reinstall with
+  `setup-spark.sh`).
+
 ## Reinstall / move to another Spark
 
 From the Spark with this folder copied over:

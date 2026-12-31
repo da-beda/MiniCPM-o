@@ -6,7 +6,8 @@
 #   minicpm-o down     stop containers and release GPU / unified memory
 #   minicpm-o status   show stack and tunnel health
 #   minicpm-o logs     follow container logs
-#   minicpm-o remove   delete containers, images, model weights and the deploy dir
+#   minicpm-o remove   delete containers, images, build cache, model pack, deploy dir
+#                      on the Spark, and tunnel state/launcher on yoga
 #
 # Environment overrides:
 #   MINICPM_O_HOST        Spark SSH host (default: spark-3f18)
@@ -114,6 +115,8 @@ cmd_status() {
   else
     echo "tunnel down"
   fi
+  echo "== installed footprint on $SPARK_HOST"
+  ssh_remote 'du -sh ~/minicpm-o 2>/dev/null || true; docker images --format "{{.Repository}}:{{.Tag}}" | grep -E "^(sparkomni-engine|sparkomni-token2wav|ghcr\.io/enntity/sparkomni):" || true' || true
 }
 
 cmd_logs() {
@@ -129,29 +132,47 @@ cmd_remove() {
   local yes=0
   [[ "${1:-}" == "--yes" || "${1:-}" == "-y" ]] && yes=1
   if [[ "$yes" != 1 ]]; then
-    printf 'Remove MiniCPM-o from %s: containers, images, 25 GB model pack and %s? [y/N] ' "$SPARK_HOST" "$REMOTE_DIR"
+    printf 'Remove MiniCPM-o from %s completely?\n  - containers, network, volumes\n  - sparkomni-engine / sparkomni-token2wav images\n  - build-only base images and BuildKit cache\n  - %s (~24 GB incl. model pack) and ~/.cache/sparkomni\n  - tunnel state and the installed minicpm-o launcher on yoga\n[y/N] ' "$SPARK_HOST" "$REMOTE_DIR"
     read -r answer
     [[ "$answer" == y || "$answer" == Y ]] || { echo "cancelled"; return 0; }
   fi
   tunnel_stop
-  ssh_remote "set +e
-    cd $REMOTE_DIR 2>/dev/null || true
-    docker compose down -v --rmi all --remove-orphans 2>/dev/null || true
-    for img in \$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^(sparkomni-engine|sparkomni-token2wav|ghcr\.io/enntity/sparkomni):' || true); do
-      docker image rm -f \$img >/dev/null 2>&1 || true
-    done
-    docker image rm -f \
-      nvcr.io/nvidia/pytorch:26.07-py3 \
-      nvidia/cuda:13.0.0-devel-ubuntu24.04 \
-      nvidia/cuda:13.0.0-runtime-ubuntu24.04 \
-      python@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54 \
-      >/dev/null 2>&1 || true
-    rm -rf $REMOTE_DIR ~/.cache/sparkomni
-    echo cleaned" || die "cleanup on $SPARK_HOST failed"
+  local cleanup_rc=0
+  ssh_remote 'bash -s' <<'REMOTE' || cleanup_rc=$?
+set +e
+cd ~/minicpm-o 2>/dev/null || true
+docker compose down -v --rmi all --remove-orphans 2>/dev/null || true
+for img in $(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^(sparkomni-engine|sparkomni-token2wav|ghcr\.io/enntity/sparkomni|nvcr\.io/nvidia/pytorch:26\.07-py3|nvidia/cuda:13\.0\.0-(devel|runtime)-ubuntu24\.04|python:3\.12-slim)($|:)' || true); do
+  docker image rm -f "$img" >/dev/null 2>&1 || true
+done
+docker image rm -f \
+  python@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54 \
+  4840d514c583 \
+  >/dev/null 2>&1 || true
+docker builder prune -af >/dev/null 2>&1 || true
+rm -rf ~/minicpm-o ~/.cache/sparkomni /tmp/sparkomni-pids
+echo cleaned
+REMOTE
+  if (( cleanup_rc != 0 )); then
+    die "cleanup on $SPARK_HOST failed (SSH error)"
+  fi
+  rm -rf "$STATE_DIR"
+  echo "== verifying cleanup on $SPARK_HOST"
+  ssh_remote 'bash -s' <<'REMOTE' || true
+set +e
+ls -d ~/minicpm-o ~/.cache/sparkomni 2>/dev/null || echo "deploy files: removed"
+docker ps -a --format '{{.Names}}' | grep -E 'minicpm|sparkomni' || echo "containers: none"
+docker images --format '{{.Repository}}:{{.Tag}}' | grep -E 'sparkomni|minicpm|nvidia/pytorch:26.07|nvidia/cuda:13.0.0|python:<none>' || echo "minicpm/base images: none"
+docker network ls --format '{{.Name}}' | grep -E 'minicpm' || echo "networks: none"
+REMOTE
   rm -rf "$STATE_DIR"
   echo "MiniCPM-o removed from $SPARK_HOST and yoga state cleared."
-  echo "Kept: SSH key/config for the Sparks, and this launcher ($0)."
-  echo "Optional extra reclaim on $SPARK_HOST: docker builder prune -af"
+  local launcher="$HOME/.local/bin/minicpm-o"
+  if [[ -f "$launcher" && "$(readlink -f "$launcher")" == "$(readlink -f "$0")" ]]; then
+    rm -f "$launcher"
+    echo "Removed launcher: $launcher"
+  fi
+  echo "Kept: SSH key/config for the Sparks and the deploy files in this git repo."
 }
 
 usage() {
@@ -163,7 +184,8 @@ minicpm-o - run MiniCPM-o 5.5 (SparkOmni, NVFP4) on spark-3f18 from yoga.
   minicpm-o down     stop containers and release GPU / unified memory
   minicpm-o status   show stack and tunnel health
   minicpm-o logs     follow container logs
-  minicpm-o remove   delete containers, images, model weights and the deploy dir
+  minicpm-o remove   delete containers, images, build cache, model pack, deploy dir
+                     on the Spark, and the launcher/state on yoga
 
 Environment overrides:
   MINICPM_O_HOST        Spark SSH host (default: spark-3f18)
