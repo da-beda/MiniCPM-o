@@ -22,6 +22,8 @@ STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/minicpm-o"
 CTRL="$STATE_DIR/ssh.sock"
 URL="http://127.0.0.1:${LOCAL_PORT}"
 REMOTE_DIR='~/minicpm-o'
+MIN_AVAIL_GIB="${MINICPM_O_MIN_AVAIL_GIB:-60}"
+IDLE_TIMEOUT_S="${MINICPM_O_IDLE_TIMEOUT_S:-300}"
 
 die() { printf 'minicpm-o: %s\n' "$*" >&2; exit 1; }
 
@@ -41,6 +43,21 @@ check_conflicts() {
       die "a two-Spark model is loaded on $host ($(echo "$bad" | tr '\n' ' ')). Wait for it to idle/unload or stop it before starting MiniCPM-o."
     fi
   done
+  # Imagination Studio and model-runtime share ~/studio-gpu.lock.d on the head
+  # Spark while they hold GPU memory. MiniCPM-o is low priority and does not
+  # start while that lock exists.
+  if ssh -o BatchMode=yes -o ConnectTimeout=6 "$OTHER_SPARK" 'test -d ~/studio-gpu.lock.d' 2>/dev/null; then
+    die "Imagination Studio or a two-Spark model holds ~/studio-gpu.lock.d on $OTHER_SPARK; MiniCPM-o is low priority and will not start."
+  fi
+}
+
+check_memory() {
+  local avail
+  avail=$(ssh_remote "bash -c 'source ~/minicpm-o/memavail.sh && mem_counting'" 2>/dev/null | awk '{print $1}')
+  [[ -n "$avail" ]] || die "could not read available memory on $SPARK_HOST"
+  if ! awk -v a="$avail" -v n="$MIN_AVAIL_GIB" 'BEGIN { exit !(a + 0 >= n + 0) }'; then
+    die "only $avail GiB available on $SPARK_HOST (MemAvailable plus parked pages); MiniCPM-o needs $MIN_AVAIL_GIB GiB to load. It is low priority and will not load into insufficient RAM; free memory first."
+  fi
 }
 
 ensure_tunnel() {
@@ -76,7 +93,12 @@ tunnel_stop() {
 
 cmd_up() {
   check_conflicts
-  ssh_remote "cd $REMOTE_DIR && docker compose up -d"
+  local engine_running=""
+  engine_running=$(ssh_remote "docker inspect -f '{{.State.Running}}' minicpm-o-engine 2>/dev/null || true")
+  if [[ "$engine_running" != "true" ]]; then
+    check_memory
+  fi
+  ssh_remote "cd $REMOTE_DIR && MINICPM_O_IDLE_TIMEOUT_S=$IDLE_TIMEOUT_S docker compose up -d"
   printf 'waiting for MiniCPM-o engine and vocoder on %s' "$SPARK_HOST"
   ssh_remote "for i in \$(seq 1 240); do curl -fsS --max-time 2 http://127.0.0.1:8080/health >/dev/null 2>&1 && exit 0; sleep 1; done; echo; cd $REMOTE_DIR && docker compose ps && docker compose logs --tail=60; exit 1" || {
     echo
@@ -86,7 +108,8 @@ cmd_up() {
   ensure_tunnel
   echo "Live Studio: $URL"
   echo "OpenAI API:  $URL/v1"
-  echo "When done:   minicpm-o down   (frees ~40+ GiB on $SPARK_HOST)"
+  echo "Idle unload: after ${IDLE_TIMEOUT_S}s without requests (watchdog on $SPARK_HOST)"
+  echo "Stop now:    minicpm-o down   (frees ~40+ GiB on $SPARK_HOST)"
 }
 
 cmd_down() {
@@ -190,10 +213,16 @@ minicpm-o - run MiniCPM-o 5.5 (SparkOmni, NVFP4) on spark-3f18 from yoga.
   minicpm-o remove   delete containers, images, build cache, model pack, deploy dir
                      on the Spark, and the launcher/state on yoga
 
+Low priority: refuses to start while two-Spark models or Studio hold the GPU lock,
+and unless the Spark has at least MINICPM_O_MIN_AVAIL_GIB available (default 60 GiB).
+Auto-unloads after MINICPM_O_IDLE_TIMEOUT_S without requests (default 300 s = 5 min).
+
 Environment overrides:
-  MINICPM_O_HOST        Spark SSH host (default: spark-3f18)
-  MINICPM_O_OTHER_SPARK second Spark checked for active two-Spark models (default: spark-4a34)
-  MINICPM_O_PORT        local tunnel port on yoga (default: 18080)
+  MINICPM_O_HOST          Spark SSH host (default: spark-3f18)
+  MINICPM_O_OTHER_SPARK   second Spark checked for active models/Studio lock (default: spark-4a34)
+  MINICPM_O_PORT          local tunnel port on yoga (default: 18080)
+  MINICPM_O_MIN_AVAIL_GIB memory floor in GiB (default: 60)
+  MINICPM_O_IDLE_TIMEOUT_S idle unload timeout in seconds (default: 300)
 EOF
 }
 

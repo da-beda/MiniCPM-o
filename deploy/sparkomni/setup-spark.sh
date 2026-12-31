@@ -5,7 +5,7 @@
 # Installs everything under ~/minicpm-o:
 #   sparkomni/                          pinned da-beda/sparkomni checkout
 #   models/minicpmo-5.5-nvfp4.sparkle/  SHA-256-verified NVFP4 checkpoint (~25 GB)
-#   docker-compose.yml                  compose stack (copied from this folder)
+#   docker-compose.yml, idle_watchdog.py, memavail.sh  copied from this folder
 # Images built: sparkomni-engine:0.3.0, sparkomni-token2wav:0.3.0
 set -euo pipefail
 
@@ -40,9 +40,11 @@ echo "[setup] building token2wav vocoder image..."
 docker build -f "$dest/sparkomni/install/Dockerfile.token2wav" \
   -t sparkomni-token2wav:0.3.0 "$dest/sparkomni"
 
-if [[ "$(readlink -f "$here/docker-compose.yml")" != "$(readlink -f "$dest/docker-compose.yml" 2>/dev/null || true)" ]]; then
-  cp "$here/docker-compose.yml" "$dest/docker-compose.yml"
-fi
+for f in docker-compose.yml idle_watchdog.py memavail.sh; do
+  if [[ "$(readlink -f "$here/$f")" != "$(readlink -f "$dest/$f" 2>/dev/null || true)" ]]; then
+    cp "$here/$f" "$dest/$f"
+  fi
+done
 
 # Keep the Spark clean: drop build-only images/cache, keep the two runtime images.
 # Only remove base images this run pulled (do not touch pre-existing ones).

@@ -6,6 +6,7 @@ name: minicpm-o
 #   engine    - native C++20/CUDA sparkomni-server (internal :8018)
 #   token2wav - 24 kHz streaming vocoder (internal :8019)
 #   studio    - Live Studio web UI + same-origin API gateway (host loopback :8080)
+#   watchdog  - stops studio/vocoder/engine after 5 idle minutes (low priority)
 #
 # Opt-in by design: restart is "no", so nothing starts at boot and occupies
 # unified memory that the two-Spark DeepSeek/GLM/NemoChonk jobs need. Start
@@ -129,6 +130,26 @@ services:
       timeout: 3s
       retries: 6
       start_period: 5s
+    restart: "no"
+    networks:
+      - minicpm
+
+  watchdog:
+    image: sparkomni-engine:0.3.0
+    container_name: minicpm-o-watchdog
+    entrypoint: ["python3", "/opt/sparkomni/idle_watchdog.py"]
+    environment:
+      IDLE_TIMEOUT_S: "${MINICPM_O_IDLE_TIMEOUT_S:-300}"
+      POLL_INTERVAL_S: "5"
+      ENGINE_HEALTH_URL: "http://engine:8018/health"
+    volumes:
+      - ./idle_watchdog.py:/opt/sparkomni/idle_watchdog.py:ro
+      - /var/run/docker.sock:/var/run/docker.sock
+    depends_on:
+      engine:
+        condition: service_healthy
+    healthcheck:
+      disable: true
     restart: "no"
     networks:
       - minicpm

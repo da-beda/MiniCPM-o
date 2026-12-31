@@ -17,10 +17,12 @@ checkpoint derived from `openbmb/MiniCPM-o-5_5` (Apache-2.0):
 | `engine` | `sparkomni-engine:0.3.0` | native `sparkomni-server` (NVFP4 35B-A3B, 256K ctx, full duplex, 8 KV banks) | internal `8018` |
 | `token2wav` | `sparkomni-token2wav:0.3.0` | 24 kHz streaming Token2Wav vocoder | internal `8019` |
 | `studio` | `sparkomni-engine:0.3.0` | Live Studio web UI + same-origin API gateway | loopback `127.0.0.1:8080` on the Spark |
+| `watchdog` | `sparkomni-engine:0.3.0` | stops the stack after 5 idle minutes (Docker socket) | none |
 
 The engine's container image includes the gateway and web UI, so `studio` runs
 `gateway/omni_gateway.py` from the same image. Only `127.0.0.1:8080` on the Spark is
 published; `engine` and `token2wav` are reachable only on the Compose network.
+The `watchdog` reuses the engine image and runs `idle_watchdog.py`.
 
 Why not the official Python `minicpmo-serve` + BF16 checkpoint? That needs ~72 GB
 weights and ~30 tok/s on a Spark, whereas the SparkOmni NVFP4 pack is ~25 GB on
@@ -54,17 +56,29 @@ curl -s http://127.0.0.1:18080/v1/chat/completions \
   -d '{"model":"sparkomni","messages":[{"role":"user","content":"Say hi."}]}'
 ```
 
-## Coexistence with the two-Spark models
+## Low priority, memory floor, idle unload
 
-`spark-3f18` and `spark-4a34` are paired for DeepSeek-V4.1-Flash, GLM-5.3-Flash,
-and NemoChonk Flash; those jobs need **both** Sparks and a memory floor. SparkOmni
-holds ~40.5 GiB UVA on `spark-3f18` (plus a few GiB for the vocoder), so:
+MiniCPM-o follows the Sparks' existing admission and idle-unload conventions:
 
-- the Compose services use `restart: "no"` — they never come back at boot;
-- `minicpm-o up` checks both Sparks for running `glm53*`, `dsv41*`, or `nemochonk*`
-  containers and refuses to start while one is loaded;
-- **run `minicpm-o down` before loading a two-Spark model** (llama-swap will not know
-  about SparkOmni and would otherwise fail its memory floor).
+- **Memory floor before loading** — `minicpm-o up` runs the same `mem_counting`
+  rule the DeepSeek/GLM/NemoChonk scripts use (`MemAvailable` plus pages parked on
+  the per-CPU free lists, from `memavail.sh`). MiniCPM-o needs **60 GiB** available
+  on `spark-3f18` (measured footprint while running is ~52 GiB). If less is free,
+  it refuses to start with the available amount and does **not** evict anything.
+- **Higher-priority blockers** — it refuses while `glm53*`, `dsv41*`, or `nemochonk*`
+  containers are running on either Spark, or while `~/studio-gpu.lock.d` exists on
+  `spark-4a34` (Imagination Studio or `model-runtime.py` holds GPU memory).
+- **Idle unload after 5 minutes** — the `watchdog` Compose service polls the engine
+  `/health` every 5 s and treats any request (`total_requests` change, active or
+  queued work) as use. After 300 s with no requests it stops `studio`,
+  `token2wav`, and `engine` through the Docker socket and exits, releasing the
+  unified memory. All services use `restart: "no"`, so they stay stopped until
+  the next `minicpm-o up` (which starts them again).
+- **Manual release** — `minicpm-o down` stops/removes the stack immediately, e.g.
+  before loading DeepSeek/GLM/NemoChonk, or `minicpm-o status` shows the state.
+
+Override the defaults for testing or policy changes:
+`MINICPM_O_MIN_AVAIL_GIB=60`, `MINICPM_O_IDLE_TIMEOUT_S=300`.
 
 `spark-3f18` was chosen over `spark-4a34` because it is the idle worker (no Caddy /
 Imagination Studio / sparkDash) and has ~1.5 TB free disk.
@@ -76,6 +90,8 @@ On `spark-3f18`:
 ```
 ~/minicpm-o/
 ├── docker-compose.yml
+├── idle_watchdog.py                     # 5-minute idle unload sidecar
+├── memavail.sh                          # shared memory-floor rule (MemAvailable + parked pages)
 ├── models/minicpmo-5.5-nvfp4.sparkle/   # 25 GB, SHA-256 verified, mounted read-only
 ├── sparkomni/                           # da-beda/sparkomni @ 038c412
 ├── fetch.log, build.log, t2w-build.log
@@ -102,7 +118,7 @@ Installed footprint on `spark-3f18` (nothing outside `~/minicpm-o` and Docker):
 - no system packages installed, no named volumes, no base images or BuildKit cache
   left behind (build-only images/cache were pruned after building; `setup-spark.sh`
   does the same on future installs)
-- while running: three containers + one Docker network (`minicpm-o_minicpm`)
+- while running: four containers (engine, vocoder, studio, watchdog) + one Docker network (`minicpm-o_minicpm`) plus `idle_watchdog.py`/`memavail.sh` in `~/minicpm-o`
 - on `spark-4a34`: only one line added to `~/.ssh/authorized_keys` for yoga
 
 On yoga: the launcher (`~/.local/bin/minicpm-o`), its tunnel socket under
@@ -158,6 +174,13 @@ The `install/build.sh --docker` engine image uses CUDA 13.5 in-image and compile
   Bank-0 duplex pin guard, `/v1/duplex/step`, and barge-in.
 - `/v1/audio/speak` returned a 24 kHz mono PCM16 WAV (first streaming path ~0.7 s
   after startup warmup).
+- Low-priority admission verified: an impossible floor (`MINICPM_O_MIN_AVAIL_GIB=999`)
+  refused before starting any container; a temporary `~/studio-gpu.lock.d` on
+  `spark-4a34` refused with the Studio/two-Spark explanation.
+- Idle unload verified with shortened timeouts (15 s and 25 s): a request reset the
+  timer, the watchdog stopped studio/vocoder/engine after the idle interval, memory
+  returned to ~116 GiB available, `minicpm-o open` reported the stack stopped, and
+  `minicpm-o up` restarted it from the exited state.
 
 ## Security
 
@@ -165,6 +188,10 @@ Because only `127.0.0.1:8080` is published on the Spark and access is through SS
 no API key is configured. Do **not** expose the gateway unauthenticated: it fronts
 `/v1/duplex/voice` and `/v1/chat/completions`. If LAN exposure is needed later,
 bind a LAN/TLS address and set `SPARKOMNI_API_KEY` / `--api-key` on the engine.
+
+The `watchdog` container mounts `/var/run/docker.sock` so it can stop its sibling
+Compose containers after the idle timeout; it is the only service with that mount
+and is removed with the stack.
 
 ## Upstream
 
