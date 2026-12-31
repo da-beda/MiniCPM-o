@@ -1,0 +1,3 @@
+[submodule "sparkomni"]
+	path = sparkomni
+	url = https://github.com/da-beda/sparkomni.git

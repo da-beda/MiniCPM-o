@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# minicpm-o - run MiniCPM-o 5.5 (SparkOmni, NVFP4) on spark-3f18 from yoga.
+#
+#   minicpm-o up       start the containers on the Spark and open the SSH tunnel
+#   minicpm-o open     open Live Studio in yoga's browser (tunnel must be up)
+#   minicpm-o down     stop containers and release GPU / unified memory
+#   minicpm-o status   show stack and tunnel health
+#   minicpm-o logs     follow container logs
+#   minicpm-o remove   delete containers, images, model weights and the deploy dir
+#
+# Environment overrides:
+#   MINICPM_O_HOST        Spark SSH host (default: spark-3f18)
+#   MINICPM_O_OTHER_SPARK second Spark checked for active two-Spark models (default: spark-4a34)
+#   MINICPM_O_PORT        local tunnel port on yoga (default: 18080)
+set -euo pipefail
+
+SPARK_HOST="${MINICPM_O_HOST:-spark-3f18}"
+OTHER_SPARK="${MINICPM_O_OTHER_SPARK:-spark-4a34}"
+LOCAL_PORT="${MINICPM_O_PORT:-18080}"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/minicpm-o"
+CTRL="$STATE_DIR/ssh.sock"
+URL="http://127.0.0.1:${LOCAL_PORT}"
+REMOTE_DIR='~/minicpm-o'
+
+die() { printf 'minicpm-o: %s\n' "$*" >&2; exit 1; }
+
+ssh_remote() {
+  ssh -o BatchMode=yes -o ConnectTimeout=10 "$SPARK_HOST" "$@"
+}
+
+check_conflicts() {
+  # The two-Spark models need both nodes and a memory floor. Refuse to start
+  # SparkOmni while one of those containers is running.
+  local host names bad
+  for host in "$OTHER_SPARK" "$SPARK_HOST"; do
+    names=$(ssh -o BatchMode=yes -o ConnectTimeout=6 "$host" \
+      "docker ps --format '{{.Names}}'" 2>/dev/null || true)
+    bad=$(printf '%s\n' "$names" | grep -E '^(glm53|dsv41|nemochonk)' || true)
+    if [[ -n "$bad" ]]; then
+      die "a two-Spark model is loaded on $host ($(echo "$bad" | tr '\n' ' ')). Wait for it to idle/unload or stop it before starting MiniCPM-o."
+    fi
+  done
+}
+
+ensure_tunnel() {
+  mkdir -p "$STATE_DIR"
+  chmod 700 "$STATE_DIR"
+  if [[ -S "$CTRL" ]] && ssh -S "$CTRL" -O check "$SPARK_HOST" >/dev/null 2>&1; then
+    return 0
+  fi
+  rm -f "$CTRL"
+  ssh -M -S "$CTRL" -f -N \
+    -o ExitOnForwardFailure=yes \
+    -o ServerAliveInterval=30 \
+    -o ServerAliveCountMax=3 \
+    -L "127.0.0.1:${LOCAL_PORT}:127.0.0.1:8080" \
+    "$SPARK_HOST"
+  local i
+  for i in $(seq 1 40); do
+    if curl -fsS --max-time 1 "$URL/health" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  die "SSH tunnel started but $URL is not answering. Check: minicpm-o logs"
+}
+
+tunnel_stop() {
+  if [[ -S "$CTRL" ]]; then
+    ssh -S "$CTRL" -O exit "$SPARK_HOST" >/dev/null 2>&1 || true
+  fi
+  rm -f "$CTRL"
+}
+
+cmd_up() {
+  check_conflicts
+  ssh_remote "cd $REMOTE_DIR && docker compose up -d"
+  printf 'waiting for MiniCPM-o engine and vocoder on %s' "$SPARK_HOST"
+  ssh_remote "for i in \$(seq 1 240); do curl -fsS --max-time 2 http://127.0.0.1:8080/health >/dev/null 2>&1 && exit 0; sleep 1; done; echo; cd $REMOTE_DIR && docker compose ps && docker compose logs --tail=60; exit 1" || {
+    echo
+    die "stack did not become healthy"
+  }
+  echo ' ready'
+  ensure_tunnel
+  echo "Live Studio: $URL"
+  echo "OpenAI API:  $URL/v1"
+  echo "When done:   minicpm-o down   (frees ~40+ GiB on $SPARK_HOST)"
+}
+
+cmd_down() {
+  tunnel_stop
+  ssh_remote "cd $REMOTE_DIR && docker compose down --remove-orphans"
+  echo "MiniCPM-o stopped; GPU / unified memory released on $SPARK_HOST."
+}
+
+cmd_open() {
+  [[ -S "$CTRL" ]] || die "tunnel is not running; run: minicpm-o up"
+  if ! curl -fsS --max-time 2 "$URL/health" >/dev/null 2>&1; then
+    ensure_tunnel
+  fi
+  echo "Opening $URL"
+  setsid -f xdg-open "$URL" >/dev/null 2>&1 || true
+}
+
+cmd_status() {
+  echo "== stack on $SPARK_HOST"
+  ssh_remote "cd $REMOTE_DIR && docker compose ps" || true
+  echo "== remote health"
+  ssh_remote "curl -fsS --max-time 3 http://127.0.0.1:8080/health" 2>/dev/null | python3 -m json.tool 2>/dev/null || echo "not running / not reachable"
+  echo "== tunnel on yoga"
+  if [[ -S "$CTRL" ]] && ssh -S "$CTRL" -O check "$SPARK_HOST" >/dev/null 2>&1; then
+    echo "tunnel up (pid in $CTRL)"
+    curl -fsS --max-time 3 "$URL/health" >/dev/null 2>&1 && echo "local $URL answers" || echo "local $URL does not answer"
+  else
+    echo "tunnel down"
+  fi
+}
+
+cmd_logs() {
+  local service="${1:-}"
+  if [[ -n "$service" ]]; then
+    ssh_remote "cd $REMOTE_DIR && docker compose logs --tail=100 -f $service"
+  else
+    ssh_remote "cd $REMOTE_DIR && docker compose logs --tail=100 -f"
+  fi
+}
+
+cmd_remove() {
+  local yes=0
+  [[ "${1:-}" == "--yes" || "${1:-}" == "-y" ]] && yes=1
+  if [[ "$yes" != 1 ]]; then
+    printf 'Remove MiniCPM-o from %s: containers, images, 25 GB model pack and %s? [y/N] ' "$SPARK_HOST" "$REMOTE_DIR"
+    read -r answer
+    [[ "$answer" == y || "$answer" == Y ]] || { echo "cancelled"; return 0; }
+  fi
+  tunnel_stop
+  ssh_remote "set +e
+    cd $REMOTE_DIR 2>/dev/null || true
+    docker compose down -v --rmi all --remove-orphans 2>/dev/null || true
+    for img in \$(docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^(sparkomni-engine|sparkomni-token2wav|ghcr\.io/enntity/sparkomni):' || true); do
+      docker image rm -f \$img >/dev/null 2>&1 || true
+    done
+    docker image rm -f \
+      nvcr.io/nvidia/pytorch:26.07-py3 \
+      nvidia/cuda:13.0.0-devel-ubuntu24.04 \
+      nvidia/cuda:13.0.0-runtime-ubuntu24.04 \
+      python@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54 \
+      >/dev/null 2>&1 || true
+    rm -rf $REMOTE_DIR ~/.cache/sparkomni
+    echo cleaned" || die "cleanup on $SPARK_HOST failed"
+  rm -rf "$STATE_DIR"
+  echo "MiniCPM-o removed from $SPARK_HOST and yoga state cleared."
+  echo "Kept: SSH key/config for the Sparks, and this launcher ($0)."
+  echo "Optional extra reclaim on $SPARK_HOST: docker builder prune -af"
+}
+
+usage() {
+  cat <<'EOF'
+minicpm-o - run MiniCPM-o 5.5 (SparkOmni, NVFP4) on spark-3f18 from yoga.
+
+  minicpm-o up       start the containers on the Spark and open the SSH tunnel
+  minicpm-o open     open Live Studio in yoga's browser (tunnel must be up)
+  minicpm-o down     stop containers and release GPU / unified memory
+  minicpm-o status   show stack and tunnel health
+  minicpm-o logs     follow container logs
+  minicpm-o remove   delete containers, images, model weights and the deploy dir
+
+Environment overrides:
+  MINICPM_O_HOST        Spark SSH host (default: spark-3f18)
+  MINICPM_O_OTHER_SPARK second Spark checked for active two-Spark models (default: spark-4a34)
+  MINICPM_O_PORT        local tunnel port on yoga (default: 18080)
+EOF
+}
+
+case "${1:-help}" in
+  up) cmd_up ;;
+  down|stop) cmd_down ;;
+  open) cmd_open ;;
+  status) cmd_status ;;
+  logs) shift; cmd_logs "${1:-}" ;;
+  remove) shift; cmd_remove "${1:-}" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

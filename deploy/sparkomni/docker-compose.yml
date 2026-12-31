@@ -1,0 +1,137 @@
+name: minicpm-o
+
+# SparkOmni (MiniCPM-o 5.5, NVFP4) for one DGX Spark (GB10 / SM121).
+#
+# Services:
+#   engine    - native C++20/CUDA sparkomni-server (internal :8018)
+#   token2wav - 24 kHz streaming vocoder (internal :8019)
+#   studio    - Live Studio web UI + same-origin API gateway (host loopback :8080)
+#
+# Opt-in by design: restart is "no", so nothing starts at boot and occupies
+# unified memory that the two-Spark DeepSeek/GLM/NemoChonk jobs need. Start
+# with `docker compose up -d`, release memory with `docker compose down`.
+# Only the studio port is published, and only on 127.0.0.1; reach it from yoga
+# through an SSH tunnel (`minicpm-o up` does both).
+
+x-gpu-device: &gpu-device
+  driver: nvidia
+  count: all
+  capabilities: [gpu]
+
+services:
+  engine:
+    image: sparkomni-engine:0.3.0
+    container_name: minicpm-o-engine
+    command:
+      - --model
+      - /model
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8018"
+      - --max-ctx
+      - "262144"
+      - --slot-ctx
+      - "32768"
+      - --max-concurrent
+      - "8"
+      - --chunk
+      - "16384"
+      - --web-dir
+      - /opt/sparkomni/web
+    volumes:
+      - ./models/minicpmo-5.5-nvfp4.sparkle:/model:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - *gpu-device
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8018/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 30s
+    restart: "no"
+    networks:
+      - minicpm
+
+  token2wav:
+    image: sparkomni-token2wav:0.3.0
+    container_name: minicpm-o-token2wav
+    command:
+      - --model-dir
+      - /model/token2wav
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8019"
+      - --ref-wav
+      - /model/ref_audio_en.wav
+    volumes:
+      - ./models/minicpmo-5.5-nvfp4.sparkle:/model:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - *gpu-device
+    ipc: host
+    ulimits:
+      memlock: -1
+      stack: 67108864
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8019/health', timeout=2)
+      interval: 5s
+      timeout: 3s
+      retries: 60
+      start_period: 60s
+    restart: "no"
+    networks:
+      - minicpm
+
+  studio:
+    image: sparkomni-engine:0.3.0
+    container_name: minicpm-o-studio
+    entrypoint: ["python3", "/opt/sparkomni/gateway/omni_gateway.py"]
+    command:
+      - --backend
+      - http://engine:8018
+      - --token2wav
+      - http://token2wav:8019
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --web-dir
+      - /opt/sparkomni/web
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      engine:
+        condition: service_healthy
+      token2wav:
+        condition: service_healthy
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+    restart: "no"
+    networks:
+      - minicpm
+
+networks:
+  minicpm: {}
