@@ -96,9 +96,11 @@ cmd_down() {
 }
 
 cmd_open() {
-  [[ -S "$CTRL" ]] || die "tunnel is not running; run: minicpm-o up"
   if ! curl -fsS --max-time 2 "$URL/health" >/dev/null 2>&1; then
-    ensure_tunnel
+    if [[ -S "$CTRL" ]] && ssh -S "$CTRL" -O check "$SPARK_HOST" >/dev/null 2>&1; then
+      die "tunnel is up but MiniCPM-o is not running; run: minicpm-o up"
+    fi
+    die "MiniCPM-o is not running; run: minicpm-o up"
   fi
   echo "Opening $URL"
   setsid -f xdg-open "$URL" >/dev/null 2>&1 || true

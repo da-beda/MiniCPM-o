@@ -24,7 +24,7 @@ docker image inspect python@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12f
 if [[ ! -d "$dest/sparkomni/.git" ]]; then
   git clone "$sparkomni_repo" "$dest/sparkomni"
 fi
-git -C "$dest/sparkomni" fetch -q origin "$sparkomni_commit" || true
+git -C "$dest/sparkomni" fetch -q origin main || git -C "$dest/sparkomni" fetch -q origin "$sparkomni_commit" || true
 git -C "$dest/sparkomni" -c advice.detachedHead=false checkout -q --detach "$sparkomni_commit"
 
 echo "[setup] building sparkomni-engine image (CUDA 13.5 SM121, ~25 s native / several min in Docker)..."
@@ -40,7 +40,9 @@ echo "[setup] building token2wav vocoder image..."
 docker build -f "$dest/sparkomni/install/Dockerfile.token2wav" \
   -t sparkomni-token2wav:0.3.0 "$dest/sparkomni"
 
-cp "$here/docker-compose.yml" "$dest/docker-compose.yml"
+if [[ "$(readlink -f "$here/docker-compose.yml")" != "$(readlink -f "$dest/docker-compose.yml" 2>/dev/null || true)" ]]; then
+  cp "$here/docker-compose.yml" "$dest/docker-compose.yml"
+fi
 
 # Keep the Spark clean: drop build-only images/cache, keep the two runtime images.
 # Only remove base images this run pulled (do not touch pre-existing ones).
